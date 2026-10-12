@@ -1,6 +1,6 @@
 blueprint:
-  name: Ultimate Smart Climate Control - v9.20.1
-  description: "**Ultimate Smart Climate Control v9.20.1**\n\n\U0001F321️ The most
+  name: Ultimate Smart Climate Control - v9.21.0
+  description: "**Ultimate Smart Climate Control v9.21.0**\n\n\U0001F321️ The most
     advanced Home Assistant climate automation with intelligent presence detection,
     dynamic fan control, outside temperature compensation, and 40-60% energy savings.\n\n##
     \U0001F680 EASY SETUP - Use the Setup Wizard!\n\n**⚠️ Don't create helpers manually!**
@@ -34,7 +34,12 @@ blueprint:
     target)\n- Time-based scheduling (morning/day/evening/night + weekends)\n- Window
     detection with auto-shutoff\n- Manual override detection (on/off and mode
     changes from the HA app, a dashboard or the remote)\n\n---\n\n**\U0001F4CB VERSION
-    UPDATES:**\n\n**v9.20.0 - Pre-conditioning you can rely on, every stop lands on target, and Bed ECO
+    UPDATES:**\n\n**v9.21.0 - Your ceiling fan speed is respected:**\n• **Fixed**:
+    changing the ceiling fan speed by hand (Low, Medium or High, from the wall switch,
+    a dashboard or the app) now pauses ceiling fan automation for the Override Timeout,
+    the same as switching the fan on or off. Before, the next check put its own speed
+    straight back.\n• Putting the fan back to the speed the automation had ends the
+    pause straight away.\n\n**v9.20.0 - Pre-conditioning you can rely on, every stop lands on target, and Bed ECO
     runs the whole night:**\n• **Fixed**: pre-conditioning now starts for rooms in Smart
     mode (while you were out, the \"room empty\" check kept resetting a 5-minute safety
     timer).\n• **Fixed**: GPS drift while parked, or a brief zone blip, no longer starts
@@ -179,9 +184,13 @@ blueprint:
 
             **How it works:**
 
-            When you toggle the ceiling fan via wall switch, HA dashboard, or app,
+            When you switch the ceiling fan on or off, or change its speed (Low,
+            Medium, High), from the wall switch, HA dashboard or app, the automation
 
-            automation detects this and pauses ceiling fan control.
+            detects this and pauses ceiling fan control for the Override Timeout.
+
+            Putting the fan back the way the automation had it (same on/off, same
+            speed) ends the pause straight away.
 
 
             Only applies if a ceiling fan entity is configured.
@@ -5823,8 +5832,19 @@ condition:
          relay changes passed the parent test, restarted the run between "old relay off"
          and "new relay on" (fan left off) and were then read as a wall-switch override
          (5 false fan overrides in 10 days). Own echoes are now dropped explicitly. #}
+      {# v9.21.0: a SPEED change on a running fan (Low/Medium/High preset, or percentage)
+         passes too. It only changes an attribute, so it used to be dropped here and the
+         next check put the automation's speed straight back (12/10: Low chosen four times
+         in eight minutes, High restored every three minutes). The automation's own speed
+         changes go off -> on (other relays off first, M38) and are echoes anyway. #}
+      {% set fa = trigger.from_state.attributes if trigger.from_state is not none else {} %}
+      {% set ta = trigger.to_state.attributes if trigger.to_state is not none else {} %}
+      {% set speed_changed = trigger.from_state is not none and trigger.to_state is not none
+         and trigger.from_state.state == 'on' and trigger.to_state.state == 'on'
+         and ((fa.get('preset_mode') or '') | string | lower != (ta.get('preset_mode') or '') | string | lower
+              or (fa.get('percentage') | string) != (ta.get('percentage') | string)) %}
       {{ trigger.from_state is not none and trigger.to_state is not none
-         and trigger.from_state.state != trigger.to_state.state
+         and (trigger.from_state.state != trigger.to_state.state or speed_changed)
          and (trigger.to_state.context.parent_id is none) and not echo }}
     {% elif trigger.id in ['presence_change', 'device_change', 'room_presence_change', 'auto_off_person_change', 'auto_off_sensor_1_change', 'auto_off_sensor_all_change', 'external_temp_change'] %}
       {# M30: Ignore attribute-only updates (GPS coords, RSSI) - only real state transitions.
@@ -7902,9 +7922,22 @@ action:
       commands always write the helper before calling the fan, so a blank helper plus a
       change with no automation parent is the user. #}\n  {% if expected in ['unknown',
       'unavailable', ''] %}\n    {% set expected = trigger.from_state.state %}\n  {%
-      endif %}\n  {% set actual = trigger.to_state.state %}\n\n  {#
+      endif %}\n  {# v9.21.0: while a speed override runs the tracker holds 'on:<speed>';
+      only its on/off part is compared here. #}\n  {% set expected = (expected | string).split(':')[0]
+      %}\n  {% set actual = trigger.to_state.state %}\n  {# v9.21.0: a speed change on a running
+      fan that the automation did not make is a hand change (dashboard, app or wall switch). #}\n
+      \ {% set fa = trigger.from_state.attributes %}\n  {% set ta = trigger.to_state.attributes
+      %}\n  {% set from_speed = (fa.get('preset_mode') or '') | string | lower %}\n  {% set
+      to_speed = (ta.get('preset_mode') or '') | string | lower %}\n  {% if from_speed in
+      ['', 'none'] and fa.get('percentage') is not none %}{% set p = fa.get('percentage')
+      | int(0) %}{% set from_speed = 'low' if p <= 33 else ('medium' if p <= 66 else 'high')
+      %}{% endif %}\n  {% if to_speed in ['', 'none'] and ta.get('percentage') is not none
+      %}{% set p = ta.get('percentage') | int(0) %}{% set to_speed = 'low' if p <= 33 else
+      ('medium' if p <= 66 else 'high') %}{% endif %}\n  {% set speed_change = trigger.from_state.state
+      == 'on' and actual == 'on' and from_speed not in ['', 'none'] and to_speed not in
+      ['', 'none'] and from_speed != to_speed %}\n\n  {#
       If automation caused this change, not an override #}\n  {% if from_automation
-      %}\n    False\n  {% elif
+      %}\n    False\n  {% elif speed_change %}\n    True\n  {% elif
       from_user_ui %}\n    {# User clicked in HA UI - override if state differs from
       expected #}\n    {{ actual != expected }}\n  {% else %}\n    {# Physical wall
       switch (no context) - check expected vs actual #}\n    {{ actual != expected
@@ -8818,12 +8851,20 @@ action:
     value_template: '{{ fan_override_active and override_behavior == ''independent'' and
       ceiling_fan_configured }}'
   - condition: template
-    value_template: "{{ trigger.to_state is defined and trigger.from_state is defined\n
-      \  and trigger.from_state.state not in ['unavailable', 'unknown']\n   and trigger.to_state.state
-      not in ['unavailable', 'unknown']\n   and (trigger.to_state.context.parent_id | default(none))
-      is none\n   and helper_expected_ceiling_fan not in [none, '', 'unavailable', 'unknown']\n
-      \  and states(helper_expected_ceiling_fan) in ['on', 'off']\n   and trigger.to_state.state
-      == states(helper_expected_ceiling_fan) }}\n"
+    # v9.21.0: a speed override stores 'on:<speed the fan left>'; putting the fan back to
+    # that speed (with it still on) ends it. An on/off override keeps the plain compare.
+    value_template: |
+      {% set exp = states(helper_expected_ceiling_fan) if helper_expected_ceiling_fan not in [none, '', 'unavailable', 'unknown'] else '' %}
+      {% set ta = trigger.to_state.attributes if trigger.to_state is defined and trigger.to_state is not none else {} %}
+      {% set to_speed = (ta.get('preset_mode') or '') | string | lower %}
+      {% if to_speed in ['', 'none'] and ta.get('percentage') is not none %}{% set p = ta.get('percentage') | int(0) %}{% set to_speed = 'low' if p <= 33 else ('medium' if p <= 66 else 'high') %}{% endif %}
+      {% set put_back = (exp in ['on', 'off'] and trigger.to_state.state == exp)
+         or (exp.startswith('on:') and trigger.to_state.state == 'on' and to_speed == exp.split(':')[1]) %}
+      {{ trigger.to_state is defined and trigger.from_state is defined
+         and trigger.from_state.state not in ['unavailable', 'unknown']
+         and trigger.to_state.state not in ['unavailable', 'unknown']
+         and (trigger.to_state.context.parent_id | default(none)) is none
+         and put_back }}
   then:
   - if:
     - condition: template
@@ -8845,8 +8886,11 @@ action:
   - service: system_log.write
     data:
       message: "✅ {{ room_name | upper }} FAN OVERRIDE CLEARED - FAN PUT BACK (INDEPENDENT
-        MODE) • Fan changed: {{ trigger.from_state.state }} → {{ trigger.to_state.state
-        }}, which is what the automation wanted • Ceiling fan automation resuming • AC
+        MODE) • Fan changed: {{ trigger.from_state.state }}{{ ' (' ~ trigger.from_state.attributes.preset_mode
+        ~ ')' if trigger.from_state.attributes.preset_mode is defined and trigger.from_state.attributes.preset_mode
+        and trigger.from_state.state == 'on' else '' }} → {{ trigger.to_state.state }}{{ ' (' ~ trigger.to_state.attributes.preset_mode
+        ~ ')' if trigger.to_state.attributes.preset_mode is defined and trigger.to_state.attributes.preset_mode
+        and trigger.to_state.state == 'on' else '' }}, which is what the automation wanted • Ceiling fan automation resuming • AC
         {{ 'override still active' if states(helper_override_source) == 'ac' else 'was
         not affected' }}\n"
       level: warning
@@ -8873,6 +8917,17 @@ action:
   - condition: template
     value_template: '{{ trigger.id == ''ceiling_fan_state_change'' }}'
   then:
+  # v9.21.0: the speeds either side of the change (preset, else percentage band), the text
+  # the logs show, and what the tracker remembers: 'on:<speed the fan left>' for a speed
+  # override (so putting that speed back ends it), the plain on/off state otherwise.
+  - variables:
+      fan_from_speed: >-
+        {% set a = trigger.from_state.attributes %}{% set s = (a.get('preset_mode') or '') | string | lower %}{% if s in ['', 'none'] and a.get('percentage') is not none %}{% set p = a.get('percentage') | int(0) %}{% set s = 'low' if p <= 33 else ('medium' if p <= 66 else 'high') %}{% endif %}{{ s if trigger.from_state.state == 'on' and s not in ['', 'none'] else '' }}
+      fan_to_speed: >-
+        {% set a = trigger.to_state.attributes %}{% set s = (a.get('preset_mode') or '') | string | lower %}{% if s in ['', 'none'] and a.get('percentage') is not none %}{% set p = a.get('percentage') | int(0) %}{% set s = 'low' if p <= 33 else ('medium' if p <= 66 else 'high') %}{% endif %}{{ s if trigger.to_state.state == 'on' and s not in ['', 'none'] else '' }}
+      fan_speed_change: "{{ trigger.from_state.state == 'on' and trigger.to_state.state == 'on' and fan_from_speed != '' and fan_to_speed != '' and fan_from_speed != fan_to_speed }}"
+      fan_change_text: "{{ trigger.from_state.state }}{{ ' (' ~ fan_from_speed ~ ')' if fan_from_speed else '' }} → {{ trigger.to_state.state }}{{ ' (' ~ fan_to_speed ~ ')' if fan_to_speed else '' }}"
+      fan_expected_record: "{{ 'on:' ~ fan_from_speed if fan_speed_change else trigger.from_state.state }}"
   - if:
     - condition: template
       value_template: '{{ override_behavior == ''independent'' }}'
@@ -8931,13 +8986,12 @@ action:
         target:
           entity_id: '{{ helper_expected_ceiling_fan }}'
         data:
-          value: '{{ trigger.from_state.state }}'
+          value: '{{ fan_expected_record }}'
         continue_on_error: true
     - service: system_log.write
       data:
         message: "\U0001F300\U0001F6A8 {{ room_name | upper }} CEILING FAN OVERRIDE
-          (INDEPENDENT MODE) • Fan changed: {{ trigger.from_state.state }} → {{ trigger.to_state.state
-          }} • Fan entity: {{ trigger.entity_id }} • Expected state: {{ states(helper_expected_ceiling_fan)
+          (INDEPENDENT MODE) • Fan changed: {{ fan_change_text }} • Fan entity: {{ trigger.entity_id }} • Expected state: {{ states(helper_expected_ceiling_fan)
           | default('unknown') }} • Detection source: {{ 'HA UI click' if (trigger.to_state.context.user_id
           is not none and trigger.to_state.context.parent_id is none) else 'Physical
           wall switch' }} • Override Duration: {{ override_timeout }}h • Ceiling fan
@@ -8947,8 +9001,8 @@ action:
       data:
         message: '[OVERRIDE_LOG] CEILING FAN OVERRIDE (INDEPENDENT) - {{ room_name
           | upper }} - {{ now().strftime(''%Y-%m-%d %H:%M:%S'') }} [OVERRIDE_LOG]
-          TRIGGER: id={{ trigger.id }} | from={{ trigger.from_state.state }} | to={{
-          trigger.to_state.state }} [OVERRIDE_LOG] FAN: entity={{ trigger.entity_id
+          TRIGGER: id={{ trigger.id }} | change={{ fan_change_text }} | speed_change={{
+          fan_speed_change }} [OVERRIDE_LOG] FAN: entity={{ trigger.entity_id
           }} | expected={{ states(helper_expected_ceiling_fan) | default(''N/A'')
           }} [OVERRIDE_LOG] BEHAVIOR: independent | override_source={{ ''both'' if
           ac_override_active else ''fan'' }} | control_mode={{ control_mode }} (unchanged)
@@ -9010,13 +9064,12 @@ action:
         target:
           entity_id: '{{ helper_expected_ceiling_fan }}'
         data:
-          value: '{{ trigger.from_state.state }}'
+          value: '{{ fan_expected_record }}'
         continue_on_error: true
     - service: system_log.write
       data:
         message: "\U0001F300\U0001F6A8 {{ room_name | upper }} CEILING FAN MANUAL
-          OVERRIDE DETECTED (LINKED MODE) • Fan changed: {{ trigger.from_state.state
-          }} → {{ trigger.to_state.state }} • Fan entity: {{ trigger.entity_id }}
+          OVERRIDE DETECTED (LINKED MODE) • Fan changed: {{ fan_change_text }} • Fan entity: {{ trigger.entity_id }}
           • Expected state: {{ states(helper_expected_ceiling_fan) | default('unknown')
           }} • Detection source: {{ 'HA UI click' if (trigger.to_state.context.user_id
           is not none and trigger.to_state.context.parent_id is none) else 'Physical
@@ -9028,7 +9081,7 @@ action:
       data:
         message: '[OVERRIDE_LOG] CEILING FAN OVERRIDE (LINKED) - {{ room_name | upper
           }} - {{ now().strftime(''%Y-%m-%d %H:%M:%S'') }} [OVERRIDE_LOG] TRIGGER:
-          id={{ trigger.id }} | from={{ trigger.from_state.state }} | to={{ trigger.to_state.state
+          id={{ trigger.id }} | change={{ fan_change_text }} | speed_change={{ fan_speed_change
           }} [OVERRIDE_LOG] FAN: entity={{ trigger.entity_id }} | expected={{ states(helper_expected_ceiling_fan)
           | default(''N/A'') }} [OVERRIDE_LOG] BEHAVIOR: linked | override_source=both
           | control_mode={{ control_mode }} → Override
@@ -10173,7 +10226,7 @@ action:
       - if:
         - condition: template
           value_template: '{{ ceiling_fan_configured and not fan_override_active and (ceiling_fan_is_on | bool)
-            and helper_expected_ceiling_fan not in [none, '''', ''unavailable'', ''unknown''] and states(helper_expected_ceiling_fan)
+            and helper_expected_ceiling_fan not in [none, '''', ''unavailable'', ''unknown''] and states(helper_expected_ceiling_fan).split('':'')[0]
             == ''on'' }}'
         then:
         - if:
