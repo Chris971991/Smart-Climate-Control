@@ -815,6 +815,17 @@ class SmartClimateHelperCreatorConfigFlow(config_entries.ConfigFlow, domain=DOMA
                 )
             )
 
+            # v4.5.0 (blueprint v9.22.0): pre-conditioning has its own distance, no upper
+            # limit; 0 = use the home zone distance above.
+            data_schema_dict[vol.Optional("precond_distance", default=0)] = selector.NumberSelector(
+                selector.NumberSelectorConfig(
+                    min=0,
+                    step=100,
+                    mode="box",
+                    unit_of_measurement="m",
+                )
+            )
+
         # Presence confirmation delay (always shown)
         data_schema_dict[vol.Optional("presence_confirmation_delay", default=0)] = selector.NumberSelector(
             selector.NumberSelectorConfig(
@@ -1999,6 +2010,7 @@ You can dismiss this notification once you've copied the card YAML (if desired).
                     "proximity_sensor": config.get("proximity_sensor", None) if config.get("proximity_sensor") else None,
                     "direction_sensor": config.get("direction_sensor", None) if config.get("direction_sensor") else None,
                     "home_zone_distance": config.get("home_zone_distance", 10000),
+                    "precond_distance": config.get("precond_distance", 0),
                 },
             },
         }

@@ -1,6 +1,6 @@
 blueprint:
-  name: Ultimate Smart Climate Control - v9.21.0
-  description: "**Ultimate Smart Climate Control v9.21.0**\n\n\U0001F321️ The most
+  name: Ultimate Smart Climate Control - v9.22.0
+  description: "**Ultimate Smart Climate Control v9.22.0**\n\n\U0001F321️ The most
     advanced Home Assistant climate automation with intelligent presence detection,
     dynamic fan control, outside temperature compensation, and 40-60% energy savings.\n\n##
     \U0001F680 EASY SETUP - Use the Setup Wizard!\n\n**⚠️ Don't create helpers manually!**
@@ -34,7 +34,7 @@ blueprint:
     target)\n- Time-based scheduling (morning/day/evening/night + weekends)\n- Window
     detection with auto-shutoff\n- Manual override detection (on/off and mode
     changes from the HA app, a dashboard or the remote)\n\n---\n\n**\U0001F4CB VERSION
-    UPDATES:**\n\n**v9.21.0 - Your ceiling fan speed is respected:**\n• **Fixed**:
+    UPDATES:**\n\n**v9.22.0 - Pre-conditioning distance has no limit:**\n• **New**: Pre-conditioning Distance, its own setting with no upper limit, so pre-conditioning can start further from home. Leave it at 0 to keep using the Home Zone Distance as before.\n• Room Empty and Away still go by the Home Zone Distance, so a long pre-conditioning distance does not keep rooms out of Away.\n• **Fixed**: if the distance sensor goes unavailable, nobody counts as heading home.\n\n**v9.21.0 - Your ceiling fan speed is respected:**\n• **Fixed**:
     changing the ceiling fan speed by hand (Low, Medium or High, from the wall switch,
     a dashboard or the app) now pauses ceiling fan automation for the Override Timeout,
     the same as switching the fan on or off. Before, the next check put its own speed
@@ -884,9 +884,9 @@ blueprint:
           description: |-
             Your home's radius for the proximity sensor.
 
-            • **Pre-conditioning** starts when someone heading home comes inside it.
             • **Room Empty** (rather than Away) handles an empty room while anyone is home or inside it.
             • **Away** needs nobody home.
+            • **Pre-conditioning** uses this too, unless you set its own distance below.
           default: 5000
           selector:
             number:
@@ -895,6 +895,20 @@ blueprint:
               step: 500.0
               unit_of_measurement: m
               mode: slider
+        precond_distance:
+          name: Pre-conditioning Distance
+          description: |-
+            How far from home someone heading home can be when **pre-conditioning** starts. No upper limit: set it from how long your drive is and how long the room takes to cool or heat.
+
+            • **0** = use the Home Zone Distance above (how it worked before v9.22.0).
+            • Only the approach uses it. Room Empty and Away still go by the Home Zone Distance.
+          default: 0
+          selector:
+            number:
+              min: 0
+              step: 100
+              unit_of_measurement: m
+              mode: box
     away_settings:
       name: Away Mode Settings
       icon: mdi:home-export-outline
@@ -5526,6 +5540,10 @@ variables:
   presence_timeout: !input presence_timeout_minutes
   presence_confirmation_delay: !input presence_confirmation_delay
   home_zone_distance: !input home_zone_distance
+  # v9.22.0: the approach (pre-conditioning) distance has its own input; 0 keeps the home radius.
+  precond_distance_input: !input precond_distance
+  approach_distance: "{{ (precond_distance_input | float(0)) if (precond_distance_input | float(0)) > 0
+    else (home_zone_distance | float(0)) }}"
   room_sensors: !input room_presence_sensors
   room_name: !input room_name
   room_ble_name: !input room_name
@@ -5690,6 +5708,12 @@ variables:
   - smart_off
   - auto_off_off
   - window_off
+# v9.22.0: inputs the approach_zone_entered template trigger reads (triggers cannot see
+# the variables above).
+trigger_variables:
+  tv_proximity_sensor: !input proximity_sensor
+  tv_home_zone_distance: !input home_zone_distance
+  tv_precond_distance: !input precond_distance
 trigger:
 - platform: state
   entity_id: !input climate_entities
@@ -5714,9 +5738,12 @@ trigger:
   id: heading_home
 # v9.20.0: coming inside the pre-conditioning distance is checked straight away instead
 # of waiting for the next periodic check.
-- platform: numeric_state
-  entity_id: !input proximity_sensor
-  below: !input home_zone_distance
+# v9.22.0: a template trigger so it can use the pre-conditioning distance (0 = the home
+# radius), and an unavailable sensor never counts as inside.
+- platform: template
+  value_template: "{% set d = tv_precond_distance | float(0) %}{% set r = d if d > 0 else (tv_home_zone_distance
+    | float(0)) %}{{ tv_proximity_sensor is string and tv_proximity_sensor != '' and is_number(states(tv_proximity_sensor))
+    and (states(tv_proximity_sensor) | float(0)) < r }}"
   id: approach_zone_entered
 - platform: state
   entity_id: !input direction_sensor
@@ -6687,9 +6714,11 @@ action:
     approaching_home: "{# v9.8.1: 'arrived' is not approaching (it lingers). v9.20.0: judged per
       person when the proximity integration's per-person sensors exist (<zone>_<person>_distance
       and _direction_of_travel): that SAME person must be not_home, heading 'towards' for at
-      least 60 s and inside the home radius. A parked person's GPS drift no longer combines
+      least 60 s and inside the approach distance. A parked person's GPS drift no longer combines
       with another person merely being out. Without per-person sensors: the nearest-person
-      sensors with the same 60 s hold, and any tracked person not_home. #}{% set people = persons
+      sensors with the same 60 s hold, and any tracked person not_home. v9.22.0: the distance
+      is approach_distance (Pre-conditioning Distance, 0 = home radius), and an unavailable
+      distance sensor never counts as inside it. #}{% set people = persons
       if persons is iterable and persons is not string else ([persons] if persons else [])
       %}{% set prox = proximity_sensor | trim if proximity_sensor else '' %}{% set dirs = direction_sensor
       | trim if direction_sensor else '' %}{% set ns = namespace(per_person=false, hit=false) %}{%
@@ -6697,13 +6726,13 @@ action:
       %}{% set pid = p.split('.')[1] if '.' in p else p %}{% set d_ent = base ~ pid ~ '_direction_of_travel'
       %}{% set x_ent = base ~ pid ~ '_distance' %}{% if states[d_ent] is not none and states[x_ent]
       is not none %}{% set ns.per_person = true %}{% set held = (as_timestamp(now()) - as_timestamp(states[d_ent].last_changed,
-      0)) >= 60 %}{% if is_state(p, 'not_home') and is_state(d_ent, 'towards') and held and (states(x_ent)
-      | float(999999)) < home_zone_distance %}{% set ns.hit = true %}{% endif %}{% endif %}{% endfor
+      0)) >= 60 %}{% if is_state(p, 'not_home') and is_state(d_ent, 'towards') and held and is_number(states(x_ent))
+      and (states(x_ent) | float(0)) < (approach_distance | float(0)) %}{% set ns.hit = true %}{% endif %}{% endif %}{% endfor
       %}{% endif %}{% if ns.per_person %}{{ ns.hit }}{% elif dirs and prox %}{% set travelling = (people
       | select('is_state', 'not_home') | list | count > 0) if people | count > 0 else true %}{%
       set held = ((as_timestamp(now()) - as_timestamp(states[dirs].last_changed, 0)) >= 60) if states[dirs]
-      is not none else false %}{{ is_state(dirs, 'towards') and held and (states(prox) | float(10000))
-      < home_zone_distance and travelling }}{% else %}False{% endif %}"
+      is not none else false %}{{ is_state(dirs, 'towards') and held and is_number(states(prox))
+      and (states(prox) | float(0)) < (approach_distance | float(0)) and travelling }}{% else %}False{% endif %}"
     time_since_change: "{% if helper_change and states(helper_change) not in ['unknown',
       'unavailable', ''] %}\n  {% set change_timestamp = as_timestamp(states(helper_change))
       %}\n  {% if change_timestamp %}\n    {{ (as_timestamp(now()) - change_timestamp)
