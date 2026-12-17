@@ -1,6 +1,6 @@
 blueprint:
-  name: Ultimate Smart Climate Control - v9.22.0
-  description: "**Ultimate Smart Climate Control v9.22.0**\n\n\U0001F321️ The most
+  name: Ultimate Smart Climate Control - v9.22.1
+  description: "**Ultimate Smart Climate Control v9.22.1**\n\n\U0001F321️ The most
     advanced Home Assistant climate automation with intelligent presence detection,
     dynamic fan control, outside temperature compensation, and 40-60% energy savings.\n\n##
     \U0001F680 EASY SETUP - Use the Setup Wizard!\n\n**⚠️ Don't create helpers manually!**
@@ -34,7 +34,7 @@ blueprint:
     target)\n- Time-based scheduling (morning/day/evening/night + weekends)\n- Window
     detection with auto-shutoff\n- Manual override detection (on/off and mode
     changes from the HA app, a dashboard or the remote)\n\n---\n\n**\U0001F4CB VERSION
-    UPDATES:**\n\n**v9.22.0 - Pre-conditioning distance has no limit:**\n• **New**: Pre-conditioning Distance, its own setting with no upper limit, so pre-conditioning can start further from home. Leave it at 0 to keep using the Home Zone Distance as before.\n• Room Empty and Away still go by the Home Zone Distance, so a long pre-conditioning distance does not keep rooms out of Away.\n• **Fixed**: if the distance sensor goes unavailable, nobody counts as heading home.\n\n**v9.21.0 - Your ceiling fan speed is respected:**\n• **Fixed**:
+    UPDATES:**\n\n**v9.22.1 - Switching the AC off in Manual mode sticks:**\n• **Fixed**: in Manual mode, when a very hot (or cold) room started the AC and you switched it off, it came back on about 5 minutes later. It now stays off until the room is at least 1°C back inside the extreme thresholds.\n\n**v9.22.0 - Pre-conditioning distance has no limit:**\n• **New**: Pre-conditioning Distance, its own setting with no upper limit, so pre-conditioning can start further from home. Leave it at 0 to keep using the Home Zone Distance as before.\n• Room Empty and Away still go by the Home Zone Distance, so a long pre-conditioning distance does not keep rooms out of Away.\n• **Fixed**: if the distance sensor goes unavailable, nobody counts as heading home.\n\n**v9.21.0 - Your ceiling fan speed is respected:**\n• **Fixed**:
     changing the ceiling fan speed by hand (Low, Medium or High, from the wall switch,
     a dashboard or the app) now pauses ceiling fan automation for the Override Timeout,
     the same as switching the fan on or off. Before, the next check put its own speed
@@ -3296,6 +3296,8 @@ blueprint:
             **Safety net for Manual mode.** When the room passes the Extreme High or Extreme Low temperature below, the automation takes over even in Manual mode, as long as someone is in the room (room presence sensors) or on the way home.
 
             It runs the AC until the room reaches the target, then hands control back to you in Manual mode.
+
+            If you switch the AC off yourself during one of these runs, it stays off: the safety net only comes back once the room is at least 1°C back inside the thresholds.
           default: true
           selector:
             boolean: {}
@@ -7757,11 +7759,24 @@ action:
     extreme_temp_detected: "{% if not extreme_override %}\n  False\n{% elif current_temp
       > extreme_high %}\n  hot\n{% elif current_temp < extreme_low %}\n  cold\n{%
       else %}\n  False\n{% endif %}\n"
+    # v9.22.1: the room is at least 1 degree back inside both extreme thresholds. A turn-off
+    # you made during an extreme run (below) holds until then, so a sensor flickering across
+    # the threshold (28.0 / 28.1) does not re-arm the extreme rule.
+    extreme_rearmed: '{{ current_temp <= (extreme_high | float(30)) - 1 and current_temp >=
+      (extreme_low | float(15)) + 1 }}'
     # H10: Unified command grace (seconds) for BOTH periodic_check and climate_state_change
     # override paths. MUST stay >= the integration's 45s _last_any_command_time grace
     # (homeassistant-daikin-optimized climate.py ~line 633/605). 50 gives 5s margin
     # for poll latency.
     override_command_grace: 50
+    # v9.22.1: in Manual, you ended the extreme-temperature run yourself. 'manual' is the label
+    # the Manual handlers write once you have taken control; a cooling/heating label with the
+    # unit OFF for longer than the command grace is the moment you switched it off (the grace
+    # keeps a one-poll pow bounce from counting). While True the extreme rule stays out.
+    manual_extreme_declined: '{{ control_mode == ''Manual'' and (last_mode == ''manual'' or
+      (last_mode in [''cooling'', ''heating''] and climate_list | length > 0 and states(climate_list[0])
+      == ''off'' and (as_timestamp(now()) - as_timestamp(states[climate_list[0]].last_changed))
+      > override_command_grace)) }}'
     manual_override_detection: "{# Step 0: Quick validation checks #} {% if not enable_ac_override_detection
       %}\n  False\n{% elif control_mode in ['Override', 'Manual', 'Pre-conditioning']
       %}\n  {# v6.6.0: Exclude Pre-conditioning mode from override detection #}\n
@@ -8056,7 +8071,8 @@ action:
       prevents helper_mode_start_time from being updated after turn-off #}\n  False\n{%
       elif control_mode == 'Manual' %}\n  {# In manual mode, only activate for extreme
       temperatures with presence #}\n  {% if extreme_temp_detected not in [false,
-      'false'] and (room_presence_detected or approaching_home) %}\n    True\n  {% elif
+      'false'] and (room_presence_detected or approaching_home) and not (manual_extreme_declined
+      | bool) %}\n    True\n  {% elif
       last_mode in ['cooling', 'heating'] and actual_ac_state == 'on' %}\n    {# v9.20.0:
       finish the extreme-temperature run to the target (entering Manual records 'off', so
       a cooling/heating last mode in Manual can only be that run); it used to be left at
@@ -8078,7 +8094,8 @@ action:
       %}\n  OFFTIME_PROTECTION (effective_off_time={{ effective_off_time }}min, helper_desynced={{
       last_mode not in ['off', 'smart_off', 'away_off', 'auto_off_off'] and actual_ac_state
       == 'off' }})\n{% elif control_mode == 'Manual' %}\n  MANUAL_MODE (extreme={{
-      extreme_temp_detected }}, presence={{ room_presence_detected }})\n{% elif control_mode
+      extreme_temp_detected }}, presence={{ room_presence_detected }}, declined={{ manual_extreme_declined
+      }})\n{% elif control_mode
       == 'Smart' %}\n  SMART_MODE (smart_presence_active={{ smart_presence_active
       }})\n{% elif control_mode == 'Pre-conditioning' %}\n  PRECOND_MODE (runtime={{
       precond_runtime_minutes }}min, arrived={{ precond_arrival_occurred }}, should_end={{
@@ -10237,14 +10254,19 @@ action:
     # starts is finished to the target (entering Manual records 'off', so a cooling/heating
     # last mode with the unit on can only be that run). It used to be left at the pull-down
     # setpoint and fan 5 once the room dropped below the extreme threshold.
+    # v9.22.1: ...unless you ended that run yourself (manual_extreme_declined): it used to fall
+    # through while the room was still above the threshold and come back on as soon as the
+    # minimum off-time ran out (Office 17/12/2026, 14:15 off by hand, 14:20 back on).
     - condition: template
       value_template: '{{ not (extreme_temp_detected in [''hot'', ''cold''] and ((room_presence_detected
-        | bool) or (approaching_home | bool))) and not (last_mode in [''cooling'', ''heating''] and
-        actual_ac_state == ''on'') }}'
+        | bool) or (approaching_home | bool)) and not (manual_extreme_declined | bool)) and not
+        (last_mode in [''cooling'', ''heating''] and actual_ac_state == ''on'') }}'
     sequence:
     # v9.20.0: a cooling/heating record left by an extreme-temperature run that you ended
     # (remote off) is cleared, so a unit you later switch on by hand is not taken over; the
     # ceiling fan that run switched on goes off with it.
+    # v9.22.1: it is cleared to 'manual' (your turn-off holds) while the room is still within
+    # 1 degree of an extreme threshold, else to 'off' (extreme rule armed again).
     - if:
       - condition: template
         value_template: '{{ last_mode in [''cooling'', ''heating''] and climate_list | length > 0 and states(climate_list[0])
@@ -10289,13 +10311,24 @@ action:
         target:
           entity_id: '{{ helper_mode }}'
         data:
-          value: 'off'
+          value: '{{ ''off'' if (extreme_rearmed | bool) else ''manual'' }}'
         continue_on_error: true
       - service: input_datetime.set_datetime
         target:
           entity_id: !input helper_mode_start_time
         data:
           datetime: '{{ now() }}'
+        continue_on_error: true
+    # v9.22.1: re-arm the extreme rule once the room is 1 degree back inside the thresholds.
+    - if:
+      - condition: template
+        value_template: '{{ last_mode == ''manual'' and (extreme_rearmed | bool) }}'
+      then:
+      - service: input_text.set_value
+        target:
+          entity_id: '{{ helper_mode }}'
+        data:
+          value: 'off'
         continue_on_error: true
     - if:
       - condition: template
